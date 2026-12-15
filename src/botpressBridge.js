@@ -9,6 +9,11 @@ const BOT_INBOX_IDS = String(process.env.BOT_INBOX_IDS || "").split(",").map(s =
 const SKIP_BROADCASTS = String(process.env.BRIDGE_SKIP_BROADCASTS ?? "true").toLowerCase() !== "false";
 const CAMPAIGN_MARKER_TTL_SECONDS = Number(process.env.CAMPAIGN_MARKER_TTL_SECONDS) || undefined;
 const VOICE_PLACEHOLDER = String(process.env.VOICE_TRANSCRIBE_FALLBACK_TEXT ?? "[رسالة صوتية]");
+// The survey agent (Wakeelk, behind its adapter router pair). A conversation the Customer Success hub
+// labelled survey-bot goes to it instead of Fahd, until the hub removes the label when the survey closes.
+const SURVEY_BOT_WEBHOOK_URL = String(process.env.SURVEY_BOT_WEBHOOK_URL || "").trim();
+const SURVEY_BOT_LABEL = String(process.env.SURVEY_BOT_LABEL ?? "survey-bot").trim();
+const SURVEY_BOT_INBOX_IDS = String(process.env.SURVEY_BOT_INBOX_IDS || "").split(",").map(s => s.trim()).filter(Boolean);
 
 const seen = new Map();
 const botpressConversationMap = new Map();
@@ -87,7 +92,7 @@ async function fillFromApi(convId, g, client) {
 }
 
 export async function forwardIncomingToBotpress(body = {}) {
-  if (!BOTPRESS_WEBHOOK_URL) return { ok: true, skipped: true, reason: "no_botpress_url" };
+  if (!BOTPRESS_WEBHOOK_URL && !SURVEY_BOT_WEBHOOK_URL) return { ok: true, skipped: true, reason: "no_botpress_url" };
   const event = String(body.event || body.name || "").toLowerCase();
   if (event && event !== "message_created") {
     return { ok: true, skipped: true, reason: "not_message_created" };
@@ -106,9 +111,6 @@ export async function forwardIncomingToBotpress(body = {}) {
   if (dup(msgId)) return { ok: true, skipped: true, reason: "duplicate" };
 
   let g = gateInfo(body);
-  if (BOT_INBOX_IDS.length && g.inboxId && !BOT_INBOX_IDS.includes(g.inboxId)) {
-    return { ok: true, skipped: true, reason: "inbox", inboxId: g.inboxId };
-  }
 
   let client;
   try {
@@ -118,6 +120,19 @@ export async function forwardIncomingToBotpress(body = {}) {
   }
   g = await fillFromApi(convId, g, client);
   if (!g.raw) return { ok: true, skipped: true, reason: "conversation_unverified", conversationId: convId };
+
+  // A survey in progress owns the conversation: no Fahd gates, no routers. A human who wants to take
+  // over removes the label; a resolved conversation is never written to.
+  const surveyInbox = !SURVEY_BOT_INBOX_IDS.length || SURVEY_BOT_INBOX_IDS.includes(g.inboxId);
+  if (SURVEY_BOT_WEBHOOK_URL && SURVEY_BOT_LABEL && surveyInbox && g.labels.includes(SURVEY_BOT_LABEL)) {
+    if (g.status === "resolved") return { ok: true, skipped: true, reason: "conversation_resolved", conversationId: convId };
+    return postToBot(SURVEY_BOT_WEBHOOK_URL, { body, g, convId, userId, msgId, audioUrl, transcribeVoice, target: "survey" });
+  }
+
+  if (!BOTPRESS_WEBHOOK_URL) return { ok: true, skipped: true, reason: "no_botpress_url" };
+  if (BOT_INBOX_IDS.length && g.inboxId && !BOT_INBOX_IDS.includes(g.inboxId)) {
+    return { ok: true, skipped: true, reason: "inbox", inboxId: g.inboxId };
+  }
   const eligibility = await checkBotpressIncomingEligibility(client, convId, g.raw, body);
   if (!eligibility.allowed) {
     return { ok: true, skipped: true, reason: eligibility.reason, conversationId: convId };
@@ -164,6 +179,15 @@ export async function forwardIncomingToBotpress(body = {}) {
     return { ok: true, skipped: true, reason: "gate_blocked", hasLabel, assigneeId: g.assigneeId, freshResolvedReentry };
   }
 
+  return postToBot(BOTPRESS_WEBHOOK_URL, { body, g, convId, userId, msgId, audioUrl, transcribeVoice, target: "fahd" });
+}
+
+/**
+ * Sends one customer message to a bot in the Botpress-webhook shape. Fahd (Botpress, or Wakeelk's
+ * router pair) and the survey agent (Wakeelk's router pair) read the same shape, and both answer on
+ * /botpress/response, so the conversation id travels the same way.
+ */
+async function postToBot(url, { body, g, convId, userId, msgId, audioUrl, transcribeVoice, target }) {
   // Voice note → transcribe so Fahd understands it; fall back to a placeholder so
   // the chat still reaches the bot instead of stalling. The conversation id is
   // unchanged, so the transcript and Fahd's reply stay in the SAME Chatwoot
@@ -206,9 +230,10 @@ export async function forwardIncomingToBotpress(body = {}) {
   };
   rememberBotpressConversation([botpressUserId, botpressConversationId], convId);
 
-  const res = await fetch(BOTPRESS_WEBHOOK_URL, {
+  const res = await fetch(url, {
     method: "POST",
-    headers: { "Content-Type": "application/json", ...(BOTPRESS_PAT ? { Authorization: `Bearer ${BOTPRESS_PAT}` } : {}) },
+    // The Botpress PAT is Fahd's Botpress credential; it never goes to another bot.
+    headers: { "Content-Type": "application/json", ...(BOTPRESS_PAT && target === "fahd" ? { Authorization: `Bearer ${BOTPRESS_PAT}` } : {}) },
     body: JSON.stringify({
       userId: botpressUserId,
       messageId: `msg-${msgId}`,
@@ -225,7 +250,7 @@ export async function forwardIncomingToBotpress(body = {}) {
       ...chatwootContext,
     }),
   });
-  return { ok: res.ok, forwarded: true, conversationId: convId };
+  return { ok: res.ok, forwarded: true, target, conversationId: convId };
 }
 
 function extractConvId(b) {
