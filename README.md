@@ -123,19 +123,30 @@ With `BOTPRESS_CLOUD_REQUIRE_RESOLVED_REENTRY=true`, the app only accepts Fahd h
 ### Survey agent (Wakeelk)
 
 Engosoft's Customer Success hub sends a WhatsApp survey template and labels the conversation
-`survey-bot`. While that label is on, every customer message in it goes to the survey agent instead
-of Fahd, in the same Botpress-webhook shape, and the agent answers on `/botpress/response` as Fahd
-does. Fahd's gates and the routers are skipped for that message; a resolved conversation is never
-forwarded. The hub removes the label when the survey closes, and a person who wants to take over
-removes it by hand.
+`survey-bot`. While that label is on, each customer message in it goes to the survey agent on
+Wakeelk through the Bridge API (`POST /v1/bridge/conversations/chatwoot-conv-<id>/messages?wait=55`),
+and the agent's reply is posted back into the conversation. Fahd's gates and the routers are skipped
+for that message; a resolved conversation is never sent.
+
+Every message carries `<survey_session>s1.<conversation id>.<signature></survey_session>`, signed
+with `SURVEY_SESSION_SECRET` (the same value as the hub's). The agent passes it back to the hub, which
+opens only the survey of that conversation; a forged or mistyped token opens nothing.
+
+If the agent does not answer (Bridge down after retries, refused, failed turn, no reply within the
+wait and 60 s of polling), the conversation gets a private note, loses the label, opens, and is
+assigned to `SURVEY_HANDOFF_AGENT_ID` (114, Amr Tamer). The agent's turn runs in the background, so
+the Chatwoot webhook is answered at once.
 
 ```text
-SURVEY_BOT_WEBHOOK_URL=https://<adapter>/router/<pair id>/messages
+SURVEY_BRIDGE_URL=https://api.wakeelk.org
+SURVEY_BRIDGE_KEY=wk_bridge_…            # the survey agent's Bridge connection key
+SURVEY_SESSION_SECRET=…                  # same as the hub's SURVEY_SESSION_SECRET
 SURVEY_BOT_LABEL=survey-bot
 SURVEY_BOT_INBOX_IDS=25
+SURVEY_HANDOFF_AGENT_ID=114
 ```
 
-Leave `SURVEY_BOT_WEBHOOK_URL` empty to turn it off. The Botpress PAT is only ever sent to Fahd.
+Off unless the URL, key and secret are all set. The Botpress PAT is only ever sent to Fahd.
 
 ## Chatwoot setup
 

@@ -1,6 +1,7 @@
 import { conversationHasBotReleaseMarker, conversationHasResolveActivity, isBroadcastConversation, makeClient, wasResolvedReopenedWithoutAgentReply } from "./operations.js";
 import { transcribeAudioUrl, firstAudioAttachmentUrl, voiceTranscriptionEnabled } from "./voiceTranscription.js";
 import { checkBotpressIncomingEligibility, checkBotpressWriteEligibility } from "./botpressEligibility.js";
+import { isSurveyConversation, runSurveyTurn, surveyBotEnabled } from "./surveyBot.js";
 
 const BOTPRESS_WEBHOOK_URL = process.env.BOTPRESS_WEBHOOK_URL || "";
 const BOTPRESS_PAT = process.env.BOTPRESS_PAT || "";
@@ -9,11 +10,7 @@ const BOT_INBOX_IDS = String(process.env.BOT_INBOX_IDS || "").split(",").map(s =
 const SKIP_BROADCASTS = String(process.env.BRIDGE_SKIP_BROADCASTS ?? "true").toLowerCase() !== "false";
 const CAMPAIGN_MARKER_TTL_SECONDS = Number(process.env.CAMPAIGN_MARKER_TTL_SECONDS) || undefined;
 const VOICE_PLACEHOLDER = String(process.env.VOICE_TRANSCRIBE_FALLBACK_TEXT ?? "[رسالة صوتية]");
-// The survey agent (Wakeelk, behind its adapter router pair). A conversation the Customer Success hub
-// labelled survey-bot goes to it instead of Fahd, until the hub removes the label when the survey closes.
-const SURVEY_BOT_WEBHOOK_URL = String(process.env.SURVEY_BOT_WEBHOOK_URL || "").trim();
-const SURVEY_BOT_LABEL = String(process.env.SURVEY_BOT_LABEL ?? "survey-bot").trim();
-const SURVEY_BOT_INBOX_IDS = String(process.env.SURVEY_BOT_INBOX_IDS || "").split(",").map(s => s.trim()).filter(Boolean);
+
 
 const seen = new Map();
 const botpressConversationMap = new Map();
@@ -92,7 +89,7 @@ async function fillFromApi(convId, g, client) {
 }
 
 export async function forwardIncomingToBotpress(body = {}) {
-  if (!BOTPRESS_WEBHOOK_URL && !SURVEY_BOT_WEBHOOK_URL) return { ok: true, skipped: true, reason: "no_botpress_url" };
+  if (!BOTPRESS_WEBHOOK_URL && !surveyBotEnabled()) return { ok: true, skipped: true, reason: "no_botpress_url" };
   const event = String(body.event || body.name || "").toLowerCase();
   if (event && event !== "message_created") {
     return { ok: true, skipped: true, reason: "not_message_created" };
@@ -122,11 +119,21 @@ export async function forwardIncomingToBotpress(body = {}) {
   if (!g.raw) return { ok: true, skipped: true, reason: "conversation_unverified", conversationId: convId };
 
   // A survey in progress owns the conversation: no Fahd gates, no routers. A human who wants to take
-  // over removes the label; a resolved conversation is never written to.
-  const surveyInbox = !SURVEY_BOT_INBOX_IDS.length || SURVEY_BOT_INBOX_IDS.includes(g.inboxId);
-  if (SURVEY_BOT_WEBHOOK_URL && SURVEY_BOT_LABEL && surveyInbox && g.labels.includes(SURVEY_BOT_LABEL)) {
+  // over removes the label; a resolved conversation is never written to. The agent may take tens of
+  // seconds, so its turn runs in the background and the webhook is answered now.
+  if (isSurveyConversation(g.labels, g.inboxId)) {
     if (g.status === "resolved") return { ok: true, skipped: true, reason: "conversation_resolved", conversationId: convId };
-    return postToBot(SURVEY_BOT_WEBHOOK_URL, { body, g, convId, userId, msgId, audioUrl, transcribeVoice, target: "survey" });
+    const text = await messageTextFor(body, audioUrl, transcribeVoice, convId);
+    const turn = runSurveyTurn(client, {
+      conversationId: Number(convId),
+      userId,
+      name: body.sender?.name || "",
+      phone: getSenderPhone(body),
+      text,
+      messageId: msgId,
+    }).catch(error => console.log("survey turn failed:", error.message));
+    if (process.env.SURVEY_AWAIT_TURN === "1") await turn;
+    return { ok: true, forwarded: true, target: "survey", conversationId: convId };
   }
 
   if (!BOTPRESS_WEBHOOK_URL) return { ok: true, skipped: true, reason: "no_botpress_url" };
@@ -187,6 +194,15 @@ export async function forwardIncomingToBotpress(body = {}) {
  * router pair) and the survey agent (Wakeelk's router pair) read the same shape, and both answer on
  * /botpress/response, so the conversation id travels the same way.
  */
+/** The text a bot reads: the message, or its voice note transcribed, or a placeholder. */
+async function messageTextFor(body, audioUrl, transcribeVoice, convId) {
+  if (body.content) return body.content;
+  if (!transcribeVoice) return VOICE_PLACEHOLDER;
+  const transcription = await transcribeAudioUrl(audioUrl);
+  console.log("voice:", JSON.stringify({ conversationId: convId, ok: transcription.ok, reason: transcription.reason, chars: transcription.transcript.length }));
+  return transcription.transcript || VOICE_PLACEHOLDER;
+}
+
 async function postToBot(url, { body, g, convId, userId, msgId, audioUrl, transcribeVoice, target }) {
   // Voice note → transcribe so Fahd understands it; fall back to a placeholder so
   // the chat still reaches the bot instead of stalling. The conversation id is
