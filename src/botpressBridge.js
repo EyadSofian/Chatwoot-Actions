@@ -1,6 +1,7 @@
 import { conversationHasBotReleaseMarker, conversationHasResolveActivity, isBroadcastConversation, makeClient, wasResolvedReopenedWithoutAgentReply } from "./operations.js";
 import { transcribeAudioUrl, firstAudioAttachmentUrl, voiceTranscriptionEnabled } from "./voiceTranscription.js";
 import { checkBotpressIncomingEligibility, checkBotpressWriteEligibility } from "./botpressEligibility.js";
+import { isSurveyConversation, runSurveyTurn, surveyBotEnabled } from "./surveyBot.js";
 
 const BOTPRESS_WEBHOOK_URL = process.env.BOTPRESS_WEBHOOK_URL || "";
 const BOTPRESS_PAT = process.env.BOTPRESS_PAT || "";
@@ -9,6 +10,7 @@ const BOT_INBOX_IDS = String(process.env.BOT_INBOX_IDS || "").split(",").map(s =
 const SKIP_BROADCASTS = String(process.env.BRIDGE_SKIP_BROADCASTS ?? "true").toLowerCase() !== "false";
 const CAMPAIGN_MARKER_TTL_SECONDS = Number(process.env.CAMPAIGN_MARKER_TTL_SECONDS) || undefined;
 const VOICE_PLACEHOLDER = String(process.env.VOICE_TRANSCRIBE_FALLBACK_TEXT ?? "[رسالة صوتية]");
+
 
 const seen = new Map();
 const botpressConversationMap = new Map();
@@ -87,7 +89,7 @@ async function fillFromApi(convId, g, client) {
 }
 
 export async function forwardIncomingToBotpress(body = {}) {
-  if (!BOTPRESS_WEBHOOK_URL) return { ok: true, skipped: true, reason: "no_botpress_url" };
+  if (!BOTPRESS_WEBHOOK_URL && !surveyBotEnabled()) return { ok: true, skipped: true, reason: "no_botpress_url" };
   const event = String(body.event || body.name || "").toLowerCase();
   if (event && event !== "message_created") {
     return { ok: true, skipped: true, reason: "not_message_created" };
@@ -106,9 +108,6 @@ export async function forwardIncomingToBotpress(body = {}) {
   if (dup(msgId)) return { ok: true, skipped: true, reason: "duplicate" };
 
   let g = gateInfo(body);
-  if (BOT_INBOX_IDS.length && g.inboxId && !BOT_INBOX_IDS.includes(g.inboxId)) {
-    return { ok: true, skipped: true, reason: "inbox", inboxId: g.inboxId };
-  }
 
   let client;
   try {
@@ -118,6 +117,29 @@ export async function forwardIncomingToBotpress(body = {}) {
   }
   g = await fillFromApi(convId, g, client);
   if (!g.raw) return { ok: true, skipped: true, reason: "conversation_unverified", conversationId: convId };
+
+  // A survey in progress owns the conversation: no Fahd gates, no routers. A human who wants to take
+  // over removes the label; a resolved conversation is never written to. The agent may take tens of
+  // seconds, so its turn runs in the background and the webhook is answered now.
+  if (isSurveyConversation(g.labels, g.inboxId)) {
+    if (g.status === "resolved") return { ok: true, skipped: true, reason: "conversation_resolved", conversationId: convId };
+    const text = await messageTextFor(body, audioUrl, transcribeVoice, convId);
+    const turn = runSurveyTurn(client, {
+      conversationId: Number(convId),
+      userId,
+      name: body.sender?.name || "",
+      phone: getSenderPhone(body),
+      text,
+      messageId: msgId,
+    }).catch(error => console.log("survey turn failed:", error.message));
+    if (process.env.SURVEY_AWAIT_TURN === "1") await turn;
+    return { ok: true, forwarded: true, target: "survey", conversationId: convId };
+  }
+
+  if (!BOTPRESS_WEBHOOK_URL) return { ok: true, skipped: true, reason: "no_botpress_url" };
+  if (BOT_INBOX_IDS.length && g.inboxId && !BOT_INBOX_IDS.includes(g.inboxId)) {
+    return { ok: true, skipped: true, reason: "inbox", inboxId: g.inboxId };
+  }
   const eligibility = await checkBotpressIncomingEligibility(client, convId, g.raw, body);
   if (!eligibility.allowed) {
     return { ok: true, skipped: true, reason: eligibility.reason, conversationId: convId };
@@ -164,6 +186,24 @@ export async function forwardIncomingToBotpress(body = {}) {
     return { ok: true, skipped: true, reason: "gate_blocked", hasLabel, assigneeId: g.assigneeId, freshResolvedReentry };
   }
 
+  return postToBot(BOTPRESS_WEBHOOK_URL, { body, g, convId, userId, msgId, audioUrl, transcribeVoice, target: "fahd" });
+}
+
+/**
+ * Sends one customer message to a bot in the Botpress-webhook shape. Fahd (Botpress, or Wakeelk's
+ * router pair) and the survey agent (Wakeelk's router pair) read the same shape, and both answer on
+ * /botpress/response, so the conversation id travels the same way.
+ */
+/** The text a bot reads: the message, or its voice note transcribed, or a placeholder. */
+async function messageTextFor(body, audioUrl, transcribeVoice, convId) {
+  if (body.content) return body.content;
+  if (!transcribeVoice) return VOICE_PLACEHOLDER;
+  const transcription = await transcribeAudioUrl(audioUrl);
+  console.log("voice:", JSON.stringify({ conversationId: convId, ok: transcription.ok, reason: transcription.reason, chars: transcription.transcript.length }));
+  return transcription.transcript || VOICE_PLACEHOLDER;
+}
+
+async function postToBot(url, { body, g, convId, userId, msgId, audioUrl, transcribeVoice, target }) {
   // Voice note → transcribe so Fahd understands it; fall back to a placeholder so
   // the chat still reaches the bot instead of stalling. The conversation id is
   // unchanged, so the transcript and Fahd's reply stay in the SAME Chatwoot
@@ -206,9 +246,10 @@ export async function forwardIncomingToBotpress(body = {}) {
   };
   rememberBotpressConversation([botpressUserId, botpressConversationId], convId);
 
-  const res = await fetch(BOTPRESS_WEBHOOK_URL, {
+  const res = await fetch(url, {
     method: "POST",
-    headers: { "Content-Type": "application/json", ...(BOTPRESS_PAT ? { Authorization: `Bearer ${BOTPRESS_PAT}` } : {}) },
+    // The Botpress PAT is Fahd's Botpress credential; it never goes to another bot.
+    headers: { "Content-Type": "application/json", ...(BOTPRESS_PAT && target === "fahd" ? { Authorization: `Bearer ${BOTPRESS_PAT}` } : {}) },
     body: JSON.stringify({
       userId: botpressUserId,
       messageId: `msg-${msgId}`,
@@ -225,7 +266,7 @@ export async function forwardIncomingToBotpress(body = {}) {
       ...chatwootContext,
     }),
   });
-  return { ok: res.ok, forwarded: true, conversationId: convId };
+  return { ok: res.ok, forwarded: true, target, conversationId: convId };
 }
 
 function extractConvId(b) {
