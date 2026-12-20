@@ -1,6 +1,6 @@
 import { conversationHasBotReleaseMarker, conversationHasResolveActivity, isBroadcastConversation, makeClient, wasResolvedReopenedWithoutAgentReply } from "./operations.js";
 import { transcribeAudioUrl, firstAudioAttachmentUrl, voiceTranscriptionEnabled } from "./voiceTranscription.js";
-import { checkBotpressIncomingEligibility, checkBotpressWriteEligibility } from "./botpressEligibility.js";
+import { checkBotpressIncomingEligibility, checkBotpressWriteEligibility, isIncomingMessage } from "./botpressEligibility.js";
 import { isSurveyConversation, runSurveyTurn, surveyBotEnabled } from "./surveyBot.js";
 
 const BOTPRESS_WEBHOOK_URL = process.env.BOTPRESS_WEBHOOK_URL || "";
@@ -94,7 +94,7 @@ export async function forwardIncomingToBotpress(body = {}) {
   if (event && event !== "message_created") {
     return { ok: true, skipped: true, reason: "not_message_created" };
   }
-  if (body.message_type !== "incoming") return { ok: true, skipped: true, reason: "not_incoming" };
+  if (!isIncomingMessage(body)) return { ok: true, skipped: true, reason: "not_incoming" };
   if (body.private === true) return { ok: true, skipped: true, reason: "private_note" };
   const audioUrl = firstAudioAttachmentUrl(body);
   // Only treat an audio-only message as forwardable when transcription is on;

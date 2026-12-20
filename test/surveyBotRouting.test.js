@@ -114,6 +114,17 @@ test("a survey message goes to the Bridge with a signed session, and the reply i
   });
 });
 
+test("an incoming numeric WhatsApp reply reaches the survey agent but outgoing and private messages do not", async () => {
+  const conversation = { id: 511, status: "open", inbox_id: 25, labels: ["survey-bot"] };
+  await withServers(conversation, () => reply("الاسم الكامل بالعربي؟"), async ({ forward, message, seen }) => {
+    assert.equal((await forward({ ...message("out"), message_type: 1 })).reason, "not_incoming");
+    assert.equal((await forward({ ...message("note"), message_type: 0, private: true })).reason, "private_note");
+    assert.equal((await forward({ ...message("yes", "نعم"), message_type: 0 })).target, "survey");
+    assert.equal(seen.bridge.length, 1);
+    assert.match(seen.bridge[0].body.message.text, /\nنعم$/);
+  });
+});
+
 test("when the agent does not answer, the conversation goes to Amr Tamer with a note, open, without the label", async () => {
   const conversation = { id: 502, status: "open", inbox_id: 25, labels: ["survey-bot", "pmp"], meta: {} };
   await withServers(conversation, () => ({ status: 503, body: {} }), async ({ forward, message, seen, labels }) => {

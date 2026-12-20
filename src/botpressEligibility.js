@@ -2,6 +2,11 @@ import { getPayload } from "./chatwootClient.js";
 
 const RELEASE_ATTRIBUTE = "engosoft_bot_release";
 
+export function isIncomingMessage(message) {
+  const type = String(message?.message_type ?? message?.messageType ?? "").toLowerCase();
+  return type === "0" || type === "incoming";
+}
+
 function messageTimeMs(message) {
   const rawTime = message?.created_at ?? message?.createdAt ?? message?.timestamp;
   if (rawTime === undefined || rawTime === null || rawTime === "") return null;
@@ -71,8 +76,7 @@ export async function checkBotpressWriteEligibility(client, conversationId, conv
 
   const customerReturned = messages.some(message => {
     if (message?.private) return false;
-    const type = String(message?.message_type ?? message?.messageType ?? "").toLowerCase();
-    if (type !== "0" && type !== "incoming") return false;
+    if (!isIncomingMessage(message)) return false;
     const messageTime = messageTimeMs(message);
     return messageTime !== null && messageTime > releasedAt;
   });
