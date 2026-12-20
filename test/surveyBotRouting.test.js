@@ -23,7 +23,7 @@ async function withServers(conversation, bridgeAnswer, run) {
   const keys = ["CHATWOOT_BASE_URL", "CHATWOOT_ACCOUNT_ID", "CHATWOOT_API_TOKEN", "BOTPRESS_WEBHOOK_URL", "BOTPRESS_PAT",
     "BRIDGE_REQUIRE_LABEL", "BOT_INBOX_IDS", "SURVEY_BRIDGE_URL", "SURVEY_BRIDGE_KEY", "SURVEY_SESSION_SECRET",
     "SURVEY_BOT_LABEL", "SURVEY_BOT_INBOX_IDS", "SURVEY_HANDOFF_AGENT_ID", "SURVEY_AWAIT_TURN", "SURVEY_BRIDGE_RETRIES",
-    "SURVEY_BRIDGE_POLL_SECONDS", "SURVEY_BRIDGE_WAIT_SECONDS"];
+    "SURVEY_BRIDGE_POLL_SECONDS", "SURVEY_BRIDGE_WAIT_SECONDS", "SURVEY_BOT_EXTERNAL"];
   const previous = Object.fromEntries(keys.map(key => [key, process.env[key]]));
   const chatwoot = createServer(async (req, res) => {
     const body = await readBody(req);
@@ -173,5 +173,18 @@ test("without the survey label Fahd's path is unchanged", async () => {
     assert.equal(result.target, "fahd");
     assert.equal(seen.fahd.length, 1);
     assert.equal(seen.bridge.length, 0);
+  });
+});
+
+test("when the hub owns survey chats, neither the agent nor Fahd touches them", async () => {
+  const conversation = { id: 507, status: "open", inbox_id: 25, labels: ["survey-bot", "needs-bot"], meta: {} };
+  await withServers(conversation, () => reply("x"), async ({ forward, message, seen }) => {
+    process.env.SURVEY_BOT_EXTERNAL = "1";
+    process.env.SURVEY_BOT_INBOX_IDS = "25,27";
+    const result = await forward(message("m-7", "4"));
+    assert.equal(result.reason, "survey_external");
+    assert.equal(seen.bridge.length, 0);
+    assert.equal(seen.fahd.length, 0);
+    assert.equal(posted(seen).length, 0);
   });
 });

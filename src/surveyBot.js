@@ -22,7 +22,12 @@ function config() {
 
 export function surveyBotEnabled() {
   const c = config();
-  return Boolean(c.bridgeUrl && c.bridgeKey && c.sessionSecret && c.label);
+  return Boolean(c.label && (surveyBotExternal() || (c.bridgeUrl && c.bridgeKey && c.sessionSecret)));
+}
+
+/** SURVEY_BOT_EXTERNAL=1: the hub answers survey conversations itself; this service only keeps out. */
+export function surveyBotExternal() {
+  return process.env.SURVEY_BOT_EXTERNAL === "1";
 }
 
 /** True for a message the survey agent owns: the label is on and the inbox is allowed. */

@@ -1,7 +1,7 @@
 import { conversationHasBotReleaseMarker, conversationHasResolveActivity, isBroadcastConversation, makeClient, wasResolvedReopenedWithoutAgentReply } from "./operations.js";
 import { transcribeAudioUrl, firstAudioAttachmentUrl, voiceTranscriptionEnabled } from "./voiceTranscription.js";
 import { checkBotpressIncomingEligibility, checkBotpressWriteEligibility, isIncomingMessage } from "./botpressEligibility.js";
-import { isSurveyConversation, runSurveyTurn, surveyBotEnabled } from "./surveyBot.js";
+import { isSurveyConversation, runSurveyTurn, surveyBotEnabled, surveyBotExternal } from "./surveyBot.js";
 
 const BOTPRESS_WEBHOOK_URL = process.env.BOTPRESS_WEBHOOK_URL || "";
 const BOTPRESS_PAT = process.env.BOTPRESS_PAT || "";
@@ -122,6 +122,9 @@ export async function forwardIncomingToBotpress(body = {}) {
   // over removes the label; a resolved conversation is never written to. The agent may take tens of
   // seconds, so its turn runs in the background and the webhook is answered now.
   if (isSurveyConversation(g.labels, g.inboxId)) {
+    // The Customer Success hub receives survey messages from its own Chatwoot webhook: stay out, and
+    // keep Fahd out too.
+    if (surveyBotExternal()) return { ok: true, skipped: true, reason: "survey_external", conversationId: convId };
     if (g.status === "resolved") return { ok: true, skipped: true, reason: "conversation_resolved", conversationId: convId };
     const text = await messageTextFor(body, audioUrl, transcribeVoice, convId);
     const turn = runSurveyTurn(client, {
